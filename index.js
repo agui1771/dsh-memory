@@ -26,11 +26,18 @@ const SELF_DIR = path.dirname(fileURLToPath(import.meta.url))
 
 /** 先找用户可编辑的那份，再退回插件自带的那份。 */
 function resolveCli() {
-  const cands = [
-    process.env.DSH_MEMORY_CLI,
-    '/sdcard/dsh/memory/memory.py',
-    path.join(SELF_DIR, 'memory.py'),
-  ].filter(Boolean)
+  // 2026-11-02：工作区里的目录加了中文括号（memory（记忆库）），
+  // 所以不能写死路径——按 glob 找一个叫 memory*.py 的真身。
+  const cands = [process.env.DSH_MEMORY_CLI, '/sdcard/dsh/memory/memory.py']
+  try {
+    for (const d of fs.readdirSync('/sdcard/dsh')) {
+      if (d.startsWith('memory')) {
+        const p = path.join('/sdcard/dsh', d, 'memory.py')
+        if (fs.existsSync(p)) cands.push(p)
+      }
+    }
+  } catch (e) { /* 不是 Android 就没有这一步 */ }
+  cands.push(path.join(SELF_DIR, 'memory.py'))
   for (const p of cands) {
     try { if (fs.existsSync(p)) return p } catch (e) { /* 下一个 */ }
   }
