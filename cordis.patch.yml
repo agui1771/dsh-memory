@@ -1,1 +1,6 @@
-v�fzj+�'b�ױ�Ǳ���r��v�zg�����ǫ�'fzj+�v�y�!�騯
+# dsh-memory 的配置层。
+# id 必须与 index.js 里的 `export const name` 完全一致（都是 memory），
+# 不一致的话插件会静默不生效 —— 这是最容易踩的坑。
+- insert:
+    - id: memory
+      name: dsh-memory
