@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "description": "长期记忆：工具化写入/检索 + 长对话自动召回。后端是本地 python3 CLI，无服务、无端口、读取路径零模型调用。",
   "type": "module",
   "main": "index.js",
