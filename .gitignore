@@ -1,1 +1,6 @@
-§'r¿§'&zj+ÉÖã²‰æzj+ÉÖã²‰éz»(¨ì¢pÈ&v§v‡ß¶‡ZÊgkkáŠÛ#²‰æŠË#²‰åm©-ƒ
+node_modules/
+__pycache__/
+*.pyc
+*.lock
+memory_db.json.lock
+.DS_Store
