@@ -40,7 +40,7 @@ def _default_db():
     if os.environ.get("DSH_MEMORY_DB"):
         return os.environ["DSH_MEMORY_DB"]
     if os.path.isdir("/sdcard"):
-        return "/sdcard/dsh/memory/memory_db.json"
+        return "/sdcard/dsh/memory（记忆库）/memory_db.json"
     return os.path.join(os.path.expanduser("~"), ".dsh", "memory", "memory_db.json")
 
 
@@ -1376,7 +1376,7 @@ def _hop2(hit, limit=3):
             continue
         if len(shared) < 2:
             t = shared[0]
-            if not (freq.get(t, 0) >= 3 and len(span.get(t, ())) <= 2):
+            if not (freq.get(t, 0) >= 3 and len(span.get(t, ())) <= 3):
                 continue
         weight = sum(1.0 / freq.get(t, 1) for t in shared) * 100
         scored.append((weight, len(shared), r, shared))
@@ -1457,7 +1457,7 @@ def recall(payload):
     # 枢纽标签（挂 >= HUB_MIN 条）同样跳过。默认关闭，hop=true 才走。
     if payload.get("hop"):
         try:
-            extra = _hop2(memories, limit=int(payload.get("hop_limit") or 3))
+            extra = _hop2(memories, limit=int(payload.get("hop_limit") or 4))
             memories = memories + extra
         except Exception:
             extra = []
