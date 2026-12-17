@@ -80,3 +80,8 @@ deep 生效时普通召回的正文会压成前 60 字预览，需要正文再�
 
 - `GUIDE.md` —— 使用说明（给人看的：怎么用、数据在哪、怎么备份、隐私）
 - `INSTALL.md` —— 安装说明（给对方的 AI 看的）
+
+## 仓库
+
+- GitHub：<https://github.com/agui1771/dsh-memory>
+- Gitee：<https://gitee.com/brocade-777/dsh-memory>
