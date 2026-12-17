@@ -110,7 +110,7 @@ sh install.sh
 
 ```sh
 # 备份
-cp /sdcard/dsh/memory/memory_db.json ~/backup-$(date +%F).json
+cp "/sdcard/dsh/memory/memory_db.json" ~/backup-$(date +%F).json
 
 # 换设备
 # 拷过去，让助手把 DSH_MEMORY_DB 指过去就行，格式完全一样
@@ -249,8 +249,8 @@ cp /sdcard/dsh/memory/memory_db.json ~/backup-$(date +%F).json
 ### ① 暂停（推荐，立即生效，不用重启）
 
 ```sh
-touch /sdcard/dsh/memory/PAUSE      # 暂停：不读、不写、不召回
-rm /sdcard/dsh/memory/PAUSE         # 恢复
+touch "/sdcard/dsh/memory/PAUSE"   # 暂停：不读、不写、不召回
+rm "/sdcard/dsh/memory/PAUSE"      # 恢复
 ```
 
 暂停期间：

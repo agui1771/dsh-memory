@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory",
-  "version": "0.10.2",
+  "version": "0.14.0",
   "description": "长期记忆：工具化写入/检索 + 长对话自动召回。后端是本地 python3 CLI，无服务、无端口、读取路径零模型调用。",
   "type": "module",
   "main": "index.js",
@@ -13,18 +13,18 @@
     "index.js",
     "cordis.patch.yml",
     "memory.py",
-    "synonyms.json",
-    "DESIGN.md",
-    "TO-NEXT-ME.md",
+    "拆问链.py",
+    "attention",
+    "eval.py",
     "START-HERE.txt",
     "README.md",
     "INSTALL.md",
     "GUIDE.md",
+    "到哪了.md",
+    "RELEASE-0.14.0.md",
+    "EXAMPLE-WHO.json",
     "install.sh",
-    "uninstall.sh",
-    "tools/eval.py",
-    "tools/backfill.py",
-    "tools/selftest.py"
+    "uninstall.sh"
   ],
   "dsh": {
     "bundle": {

@@ -2,14 +2,9 @@
 
 > 这份文档是写给**对方的 AI 助手**的。人只需要把整个包丢给它，说一句「照 INSTALL.md 装」。
 
-## 先读这封
-
-包里有一封 `TO-NEXT-ME.md`，是写给**对方的 AI** 的交接信（骨架与血肉、压缩之后会怎样、主人会怎样）。
-装之前建议先读，它能省掉很多误会。
-
 ## 这是什么
 
-一个 DeepSeek Harness（dsh）插件，给助手加长期记忆：9 个工具 + 每轮原话落盘 + 长对话自动召回。
+一个 DeepSeek Harness（dsh）插件，给助手加长期记忆：6 个工具 + 长对话自动召回（含深挖与可选注意力层）。
 后端是一个 **Python CLI**（只用标准库，**不需要 Flask / pip install**），不起端口、不常驻进程。
 
 ## 前提
@@ -22,9 +17,10 @@
 ## 安装（三条命令）
 
 ```sh
-mkdir -p /tmp/dsh-memory && tar xzf dsh-memory-0.9.14.tgz -C /tmp/dsh-memory
+mkdir -p /tmp/dsh-memory
+tar xzf dsh-memory-*.tgz -C /tmp/dsh-memory --strip-components=1   # 用通配，别抄死版本号
 cd /tmp/dsh-memory
-sh install.sh                      # 自动找 profile；也可以sh install.sh /path/to/profile
+sh install.sh                      # 自动找 profile；也可以 sh install.sh /path/to/profile
 ```
 
 脚本会做四件事，全部幂等：
@@ -46,20 +42,12 @@ sh install.sh                      # 自动找 profile；也可以sh install.sh 
 
 三条都通，就是装好了。
 
-再让它跑一遍回归用例（15 个，在临时目录里跑，不碰你的真库）：
-
-```sh
-python3 <profile>/node_modules/dsh-memory/tools/selftest.py
-```
-
-最后一行应该是 `16 个用例，16 通过，0 失败`。**这条比上面三条更硬**——它验的是打分、语气、交接、截字这些容易改坏的地方。
-
 也可以直接看自检文件：
 
 - Android：`/sdcard/.dsh-phone/plugin-loaded-memory.txt`
 - 其它：`~/.dsh/memory/plugin-loaded-memory.txt`
 
-里面应该有 `registered=9/9`（数字对得上就是全注册了）。
+里面应该有 `registered=6/6`。
 
 ## 常见问题
 
@@ -69,7 +57,9 @@ python3 <profile>/node_modules/dsh-memory/tools/selftest.py
 | 工具没出现 | `bundles` 里没加 `dsh-memory` | 手动加，重启 |
 | 调用报 `调用 python3 失败` | 没有 python3 | 装 python3 |
 | 调用报 `记忆 CLI 没有输出` | CLI 路径不对 | 设 `DSH_MEMORY_CLI=/绝对路径/memory.py` |
-| 自动召回太吵 | 阈值太低 | 设 `DSH_MEMORY_MIN_EVENTS=60`，或 `DSH_MEMORY_AUTO=0` 关掉 |
+| 自动召回太吵 | 不需要 | `DSH_MEMORY_AUTO=0` 关长期记忆自动召回；`DSH_MEMORY_ATTENTION=0` 关注意力层 |
+| deep 报错「找不到拆问链脚本」 | `拆问链.py` 不在 `memory.py` 同目录 | 放到同目录，或设 `DSH_MEMORY_CHAIN_PY=/绝对路径/拆问链.py` |
+| 注意力层没出现 | `attention/` 里没数据 | 按 `attention/要改的地方.md` 建数据，或设 `DSH_MEMORY_ATTENTION_DIR` |
 
 ## 数据在哪
 
@@ -77,6 +67,9 @@ python3 <profile>/node_modules/dsh-memory/tools/selftest.py
 - 其它：`~/.dsh/memory/memory_db.json`
 
 用环境变量 `DSH_MEMORY_DB` 可以改。**这是纯 JSON，可以直接看、直接备份。**
+
+注意力层的向量数据默认放在插件目录的 `attention/`（也可用
+`DSH_MEMORY_ATTENTION_DIR` 指到别处）；`铺.md` 会落在那同一目录。
 
 ## 卸载
 

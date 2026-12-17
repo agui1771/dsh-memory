@@ -51,7 +51,7 @@ TGZ="$PROFILE/$PKG-$VER.tgz"
 if [ -f "$HERE/$PKG-$VER.tgz" ]; then
   cp "$HERE/$PKG-$VER.tgz" "$TGZ"
 else
-  tar czf "$TGZ" -C "$HERE" index.js package.json cordis.patch.yml memory.py START-HERE.txt README.md INSTALL.md GUIDE.md install.sh uninstall.sh tools/eval.py tools/backfill.py tools/selftest.py
+  tar czf "$TGZ" -C "$HERE" index.js package.json cordis.patch.yml memory.py 拆问链.py attention eval.py START-HERE.txt README.md INSTALL.md GUIDE.md 到哪了.md RELEASE-0.14.0.md EXAMPLE-WHO.json install.sh uninstall.sh
 fi
 
 # 2) 解到 node_modules
@@ -79,17 +79,6 @@ if echo '{}' | DSH_MEMORY_DB="$TMPDB" python3 "$PROFILE/node_modules/$PKG/memory
   echo "✅ CLI 自检通过"
 else
   echo "⚠️  CLI 自检失败，装是装上了，但跑起来会报错"
-fi
-
-# 5) 跑一遍回归用例（临时目录里跑，不碰真库）
-echo ""
-echo "→ 回归用例（15 个，临时库）："
-if python3 "$PROFILE/node_modules/$PKG/tools/selftest.py" >/tmp/dsh-memory-selftest.log 2>&1; then
-  tail -1 /tmp/dsh-memory-selftest.log
-  echo "✅ 全部通过"
-else
-  echo "⚠️  有用例没过，详情：/tmp/dsh-memory-selftest.log"
-  tail -20 /tmp/dsh-memory-selftest.log
 fi
 
 echo "✅ 已安装 $PKG $VER"

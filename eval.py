@@ -23,9 +23,14 @@ import tempfile
 import importlib.util
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MEM_PY = os.path.join(os.path.dirname(HERE), "memory.py")
-if not os.path.exists(MEM_PY):
-    MEM_PY = "/sdcard/dsh/memory/memory.py"
+# 必须直接加载真身：如果这里指到一个「转发壳」，exec_module 会把壳后面
+# 真正的 main() 当 __main__ 跑掉、直接退出进程 —— 于是"评测"只吐一行
+# 空库统计就返回 0。一个不报错的哑炮，比报错难发现得多。
+_CANDS = [
+    os.environ.get("DSH_MEMORY_CLI_REAL"),
+    os.path.join(HERE, "memory.py"),            # 真身就在自己旁边
+]
+MEM_PY = next(p for p in _CANDS if p and os.path.exists(p))
 
 TMP = tempfile.mkdtemp(prefix="dsh-mem-eval-")
 os.environ["DSH_MEMORY_DB"] = os.path.join(TMP, "db.json")

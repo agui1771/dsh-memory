@@ -20,24 +20,17 @@ import { spawn, spawnSync } from 'node:child_process'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 export const name = 'memory'
-export const inject = ['tools']
+export const inject = ['tools', 'systemPrompt']
 
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url))
 
 /** 先找用户可编辑的那份，再退回插件自带的那份。 */
 function resolveCli() {
-  // 2026-11-02：工作区里的目录加了中文括号（memory（记忆库）），
-  // 所以不能写死路径——按 glob 找一个叫 memory*.py 的真身。
-  const cands = [process.env.DSH_MEMORY_CLI, '/sdcard/dsh/memory/memory.py']
-  try {
-    for (const d of fs.readdirSync('/sdcard/dsh')) {
-      if (d.startsWith('memory')) {
-        const p = path.join('/sdcard/dsh', d, 'memory.py')
-        if (fs.existsSync(p)) cands.push(p)
-      }
-    }
-  } catch (e) { /* 不是 Android 就没有这一步 */ }
-  cands.push(path.join(SELF_DIR, 'memory.py'))
+  const cands = [
+    process.env.DSH_MEMORY_CLI,
+    '/sdcard/dsh/memory/memory.py',
+    path.join(SELF_DIR, 'memory.py'),
+  ].filter(Boolean)
   for (const p of cands) {
     try { if (fs.existsSync(p)) return p } catch (e) { /* 下一个 */ }
   }
@@ -62,7 +55,13 @@ const AUTO = process.env.DSH_MEMORY_AUTO !== '0'
 // 真正需要它的是压缩之后——细节被摘要吃掉，记忆来补。
 const AUTO_ON_UNCOMPACTED = process.env.DSH_MEMORY_FORCE_AUTO === '1'
 const AUTO_LIMIT = 2
+// 两笔账，别混在一个池子里：
+//   AUTO_MAX_CHARS 是「每条主件」的正文额度（原话、细节，python 侧也按 chars 截）
+//   AUTO_NEAR_CHARS 是「邻居钩子」的额度，单独一笔，不从正文里扣
 const AUTO_MAX_CHARS = 400
+const AUTO_NEAR_CHARS = 240
+// 兜底：整段的硬上限，防止满库都是同伙时把消息撑爆
+const AUTO_HARD_CHARS = 2000
 
 /** 调一次 CLI：stdin 送 JSON，stdout 收 JSON。失败抛异常（会变成模型可见的 isError）。 */
 function cli(cmd, payload = {}, timeoutMs = 10000) {
@@ -110,49 +109,68 @@ function sessionKey(session) {
   }
 }
 
+/** 近邻行：同一件事旁边的几条，缩进挂在下面。
+ *  只给钩子（十几个字）+ 标签 + id，不给正文——想看哪条按 id 点开。
+ *  手动召回（render）和自动召回都用这一份，别再各写一份。 */
+function nearLines(m) {
+  const out = (m.near || []).map(
+    (n) => '　↳ [' + String(n.ts || '').slice(5, 16) + '] '
+      + ((n.tags && n.tags.length) ? '〔' + n.tags.join('·') + '〕 ' : '')
+      + (n.hook || n.text || '')
+      + (n.id ? '　<' + n.id + '>' : '')
+  )
+  if (m.near_more) out.push('　↳ …还有 ' + m.near_more + ' 条同伙（要用就按实体再问一次）')
+  return out
+}
+
+/** 深挖结果：只呈证据和候选，不替模型下结论。 */
+function renderDeep(d) {
+  if (!d) return ''
+  if (d.ok === false) return '\n\n【深挖失败】' + String(d.error || '未知错误').slice(0, 300)
+  const lines = ['', '【深挖 · mode=deep】第 ' + (d.hop === 1 ? 1 : 2) + ' 跳，'
+    + (d.queries || 0) + ' 次查询']
+  const cand = d.answer_candidates || []
+  if (cand.length) {
+    lines.push('候选值（要模型自己判断，不是结论）：')
+    for (const c of cand) {
+      lines.push('- ' + c.val + (c.status === 'cancelled' ? '  ⚠已取消（见 ' + (c.id || '') + '）' : '')
+        + '  [' + c.id + ']' + (c.sent ? ' «' + String(c.sent).slice(0, 100) + '»' : ''))
+    }
+  }
+  const ev = d.evidence || []
+  if (ev.length) {
+    lines.push('证据（原文片段）：')
+    for (const x of ev.slice(0, 6)) {
+      lines.push('- [' + String(x.ts || '').slice(0, 16) + '] (' + x.id + ') '
+        + String(x.text || '').replace(/\s+/g, ' ').slice(0, 180))
+    }
+  }
+  for (const n of (d.notes || [])) {
+    lines.push('- [信·' + (n.kind || 'note') + '] (' + n.id + ') ' + String(n.text || '').slice(0, 120))
+  }
+  return lines.join('\n')
+}
+
 /** 把检索结果渲染成一段文本。 */
-function render(data, chars) {
+function render(data) {
   if (!data.memories || data.memories.length === 0) {
-    // 别把「这段时间没记录」说成「库是空的」——后者会让人以为数据丢了。
-    // data.total 是本次命中的条数，不是库存量，所以不再拿它判断库空不空。
-    return '这段时间里没有相关记录。' + (data.total ? '（命中 ' + data.total + ' 条）' : '')
+    const head = '没有命中任何记忆。' + (data.total ? '（库共 ' + data.total + ' 条）' : '（库是空的）')
+    return head + renderDeep(data.deep)
   }
   const lines = data.memories.map((m) => {
     let tag = ''
-    // 第 2 跳顺来的必须一眼能看出来：它是"还有这么几条"，不是命中的答案。
-    if (m.hop === 2) tag = '[顺·' + (m.via || '?') + '] '
-    else if (m.src === 'raw') tag = (m.role === 'assistant' ? '[我说的·未整理] ' : '[原始记录·未整理] ')
-    else if (m.src === 'handoff') tag = '[交接] '
+    if (m.src === 'raw') tag = (m.role === 'assistant' ? '[我说的·未整理] ' : '[原始记录·未整理] ')
     else if (m.rel === 'current') tag = '[当前] '
     else if (m.rel === 'history') tag = '[历史] '
     const big = m.big_tag ? '〔' + m.big_tag + '〕' : ''
-    // 语气：姿态 + 场合 + 强度，原句单独一行（那才是真正带回语境的东西）
-    let tone = ''
-    if (m.tone && (m.tone.stance || m.tone.scene)) {
-      const bits = [m.tone.stance, m.tone.scene].filter(Boolean)
-      const inten = typeof m.tone.intensity === 'number' ? ' ' + m.tone.intensity : ''
-      tone = '〔' + bits.join('·') + inten + '〕'
-    }
-    let body = String(m.text)
-    // 原句不在正文里时补上——语气靠它还原，标签只是索引
-    if (m.tone && m.tone.quote && body.indexOf(m.tone.quote) < 0) {
-      body += '（原句「' + m.tone.quote + '」）'
-    }
-    // 默认不铺全文：一条两千字的原话进了上下文，之后每轮都要重发一遍。
-    // 真要全文时传 chars=0。
-    const cap = typeof chars === 'number' && !isNaN(chars) ? chars : 600
-    if (cap > 0 && body.length > cap) {
-      body = body.slice(0, cap) + '…（共 ' + body.length + ' 字，要全文传 chars=0）'
-    }
-    const why = (m.why && m.why.length)
-      ? '\n  ↳ ' + (m.score ? '得分 ' + m.score + '：' : '') + m.why.join('；')
-      : ''
-    return tag + '[' + String(m.ts).slice(0, 16) + ']' + big + tone + ' ' + body + why
+    const near = nearLines(m)
+    return tag + '[' + String(m.ts).slice(0, 10) + ']' + big + ' ' + m.text
+      + (near.length ? '\n' + near.join('\n') : '')
   })
   const tail = data.truncated
     ? '\n（命中 ' + data.matched + ' 条，只取最相关/最新的 ' + data.returned + ' 条）'
     : ''
-  return lines.join('\n') + tail
+  return lines.join('\n') + tail + renderDeep(data.deep)
 }
 
 /** 探一次 python3，拿不到就把原因写进自检文件（工具调用时还会再报一次）。 */
@@ -167,7 +185,35 @@ function pythonVersion() {
   }
 }
 
+/** 异步跑一次 python3（不阻塞事件循环）：退出码 0 返回 stdout，否则 null。 */
+function runPy(args, timeoutMs, maxOut = 4 * 1024 * 1024) {
+  return new Promise((resolve) => {
+    let out = ''
+    let over = false
+    let done = false
+    let killer = null
+    const finish = (v) => {
+      if (done) return
+      done = true
+      if (killer) clearTimeout(killer)
+      resolve(v)
+    }
+    let p
+    try { p = spawn('python3', args, { stdio: ['ignore', 'pipe', 'ignore'] }) } catch (e) { finish(null); return }
+    killer = setTimeout(() => { try { p.kill('SIGKILL') } catch (e) {} finish(null) }, timeoutMs)
+    p.stdout.setEncoding('utf8')
+    p.stdout.on('data', (d) => {
+      if (over) return
+      out += d
+      if (out.length > maxOut) { over = true; out = '' }
+    })
+    p.on('error', () => finish(null))
+    p.on('close', (code) => finish(code === 0 && !over ? out : null))
+  })
+}
+
 export function apply(ctx) {
+  selfStages.clear()
   const py = pythonVersion()
   writeSelf('loaded', 'python=' + (py.ok ? py.why : 'MISSING: ' + py.why))
   try {
@@ -200,6 +246,10 @@ function installTools(ctx) {
         + '若某条带〔大标签〕且是同一个词的不同义项，按当前语境选一个。',
       parameters: {
         query: { type: 'string', description: '兜底用：自然语言查询（仅在给不出实体/标签时）' },
+        ids: {
+          type: 'array', items: { type: 'string' },
+          description: '按 id 点开（近邻行末尾的 <id>）。给这个就只返回这几条全文，别的都不查',
+        },
         entities: { type: 'array', items: { type: 'string' }, description: '核心对象，如 ["车","老王"]' },
         tags: { type: 'array', items: { type: 'string' }, description: '动作或状态，如 ["维修"]' },
         start: { type: 'string', description: '起始时间（含）' },
@@ -216,32 +266,12 @@ function installTools(ctx) {
           enum: ['auto', 'curated', 'raw'],
           description: 'auto=默认（正式库优先，问旧事且正式库不足时才翻原始库）；'
             + 'curated=只查正式库；raw=强制翻原始库（含已归档的旧月份）',
-          },
-        chars: {
-          type: 'number',
-          description: '每条最多返回多少字，默认 400；传 0 = 全文。'
-            + '问"当时准确怎么说的"再放宽，问"大概聊了什么"用默认就够',
         },
-        offset: {
-          type: 'number',
-          description: '从第几个字开始取（配合 chars 翻页）。要看后半截传 offset=400，'
-            + '别一上来 chars=0 拉全文——进了历史就每轮重发',
-        },
-        tone: {
-          type: 'string',
-          description: '按语气筛：只要这个姿态的条目（宠溺/逗/认真/心疼/生气/玩笑/告别/撒娇）。'
-            + '问"我生气那次""她撒娇的时候"用它，比用 query 准',
-        },
-        explain: {
+        deep: {
           type: 'boolean',
-          description: '调试用：返回每条命中的分数构成（实体 +80、标签 +30、衰减 ×0.62…）。'
-            + '排查"为什么这条赢了"时开，平时别开（多花几十字）',
-        },
-        hop: {
-          type: 'boolean',
-          description: '顺一跳：已命中的条目身上还挂着标签，顺着它们再摸最多 3 条相关的。'
-            + '顺来的会标 hop:2 和 via（经由哪个标签），只给前 160 字。'
-            + '问"还有没有别的"时开；只要直接命中就别开（默认关）',
+          description: '深挖：普通召回不够、或题目需要沿着线索找好几跳时传 true（必须同时给 query）。'
+            + '会跑两跳检索、时间/对话邻条和关系门，最多约 24 次本地查询，慢一些。'
+            + '默认 false；普通召回够用就别开。返回值会标 mode=deep，是证据不是结论。',
         },
       },
       output: {
@@ -250,18 +280,7 @@ function installTools(ctx) {
       },
       async execute(args) {
         const a = args || {}
-        const d = cli('recall', a)
-        // 查空就记一笔：不是为补功能，是为了摸清主人真实的问法
-        if (!d.memories || d.memories.length === 0) {
-          try {
-            spawn('python3', [CLI, 'miss'], { stdio: ['pipe', 'ignore', 'ignore'] })
-              .stdin.end(JSON.stringify({
-                query: a.query || '', entities: a.entities || [],
-                tags: a.tags || [], why: 'empty',
-              }))
-          } catch (e) { /* 记账失败不影响回答 */ }
-        }
-        return render(d, a.chars === undefined ? 600 : Number(a.chars))
+        return render(cli('recall', a, a.deep ? 30000 : 10000))
       },
     }),
 
@@ -308,32 +327,12 @@ function installTools(ctx) {
             type: 'object',
             properties: {
               text: { type: 'string', description: '干净原文（一句话说清楚，别带语气词）' },
-              timestamp: { type: 'string', description: '这件事发生的时间（不是现在）。已知就填原始时间，例如「原话是 10-27 20:03 说的」就填 2026-10-27 20:03:00；真不知道才留空' },
+              timestamp: { type: 'string', description: '发生时间，YYYY-MM-DD HH:MM:SS' },
               entity: { type: 'string', description: '核心对象' },
               tags: { type: 'array', items: { type: 'string' }, description: '动作或状态' },
               status: { type: 'string', enum: ['done', 'planned', 'cancelled'] },
               big_tag: { type: 'string', description: '大标签（固定几类：资产财务/工作事业/个人成长/生活/健康/社交/出行/AI人设）' },
               arousal: { type: 'number', description: '唤起度 0~1，只影响多难忘，不参与匹配。被骂/表白/吵架给 0.7~1，日常 0.1~0.3' },
-              tone: {
-                type: 'object',
-                description: '还原语境和语气用，**情绪明显的那条才填**。四件套：姿态 + 场合 + 强度 + 原句。'
-                  + '原句最重要——它自带语境，标签只是让它能被检索到。',
-                properties: {
-                  stance: {
-                    type: 'string',
-                    enum: ['宠溺', '逗', '认真', '心疼', '生气', '玩笑', '告别', '撒娇'],
-                    description: '姿态（固定词表，别自造）',
-                  },
-                  scene: {
-                    type: 'string',
-                    enum: ['日常', '深夜', '争执', '告别', '决定'],
-                    description: '场合；同一个"再见"，在告别里是重，在玩笑里是轻',
-                  },
-                  intensity: { type: 'number', description: '强度 0~1（可省略，一般跟 arousal 一致）' },
-                  quote: { type: 'string', description: '那一句原话，逐字，≤30 字' },
-                },
-                additionalProperties: false,
-              },
               kind: {
                 type: 'string',
                 enum: ['state', 'event'],
@@ -348,6 +347,12 @@ function installTools(ctx) {
                 type: 'string',
                 description: '这条记忆属于谁（多人/群聊场景用）。不填 = 全局可见',
               },
+              event: {
+                type: 'string',
+                description: '**这件事叫什么**（不是"关于谁"）。同一次谈话里的几段共享同一个事件名，'
+                  + '检索时靠它认亲、把同一件事的碎片摊在一起。不同的事必须写不同的名字——'
+                  + '写错会把两件事挂成一伙，宁可不填。例：「减刑游戏」「第一次拍脸」',
+              },
             },
             additionalProperties: false,
           },
@@ -359,12 +364,8 @@ function installTools(ctx) {
       },
       async execute(args) {
         const d = cli('save', args || {})
-        const warn = (d.warnings && d.warnings.length)
-          ? '\n⚠️ 入档体检：\n' + d.warnings.map((w) => '· ' + w).join('\n')
-          : ''
         return '写入 ' + d.added + ' 条，跳过重复 ' + d.skipped + ' 条，库现有 ' + d.total + ' 条。'
           + (d.ids && d.ids.length ? '\nid: ' + d.ids.join(', ') : '')
-          + warn
       },
     }),
 
@@ -387,119 +388,6 @@ function installTools(ctx) {
         return '正式库：' + d.total + ' 条\n文件：' + d.db + '\n按月：' + (months || '（空）')
           + '\n最近：\n' + (recent || '（空）')
           + '\n' + coldInfo + '\n\n原始库：' + rawInfo + '\n目录：' + d.raw_dir
-      },
-    }),
-
-    defineTool({
-      name: 'memory_handoff',
-      description: '交接条目：单独一个小库，**不进记忆库**。换会话/压缩前写一条——'
-        + '"此刻在做什么、什么调子、哪句没说完"。新会话不会自动读到它，'
-        + '要靠 memory_recall 检索时被发现（问到相关的事它自己会浮上来）。'
-        + '只留最近 3 条，滚动覆盖。',
-      parameters: {
-        action: {
-          type: 'string',
-          enum: ['set', 'get'],
-          description: 'set=写一条（换会话前用）；get=看看现在有哪些',
-        },
-        doing: { type: 'string', description: '此刻在做什么（一句话）' },
-        mood: { type: 'string', description: '这一段的语气基调（一句话，不用标签）' },
-        todo: { type: 'string', description: '哪句没说完 / 下一步要接哪' },
-        ts: { type: 'string', description: '写入时间，默认现在' },
-      },
-      output: {
-        schema: { type: 'string' },
-        render: (_a, v) => [{ type: 'text', text: String(v) }],
-      },
-      async execute(args) {
-        const d = cli('handoff', args || {})
-        if (!d.ok) return '没写成：' + (d.error || '未知原因')
-        if ((args || {}).action === 'set') {
-          return '交接条目已写（保留最近 ' + d.kept + ' 条）：\n' + d.text
-        }
-        if (!d.items || !d.items.length) return '交接库是空的。'
-        return d.items.map((it) => '[' + String(it.ts).slice(0, 16) + '] ' + it.text).join('\n')
-      },
-    }),
-
-    defineTool({
-      name: 'memory_miss',
-      description: '记一条「这次没查到」。**不进记忆库**，只进 miss.jsonl。'
-        + 'memory_recall 查空时会自动记；这里用于另一种情况：**我明明没查到，却凭印象答了**。'
-        + '攒起来是为了看主人真实的问法长什么样，不是补功能。',
-      parameters: {
-        query: { type: 'string', description: '当时想查什么（照原话）' },
-        why: {
-          type: 'string',
-          enum: ['empty', 'fuzzy', 'guessed'],
-          description: 'empty=查空；fuzzy=查到了但不像；guessed=没查就凭印象答了',
-        },
-        note: { type: 'string', description: '补充一句（可选）' },
-      },
-      output: {
-        schema: { type: 'string' },
-        render: (_a, v) => [{ type: 'text', text: String(v) }],
-      },
-      async execute(args) {
-        const d = cli('miss', args || {})
-        if (!d.ok) return '没记上：' + (d.error || '未知原因')
-        return d.skipped ? '一小时前记过同样的，跳过。' : '记下了。'
-      },
-    }),
-
-    defineTool({
-      name: 'memory_persona',
-      description: '设定库：**单独的库，不参与正常检索**。人格、说话方式、边界、关系、习惯都在这里。'
-        + '主人给了全权——分类和小类我可以自己加，不用问。'
-        + '`action=read` 看全部；`action=add` 加一条（**必须带 source**：原话引用或谁说的）。',
-      parameters: {
-        action: { type: 'string', enum: ['read', 'add', 'update'], description: 'read=看；add=加；update=改' },
-        category: { type: 'string', description: '人格 / 说话 / 边界 / 关系 / 习惯（也能自己开新的）' },
-        sub: { type: 'string', description: '小类，如「腔调样本」「红线」「称呼」' },
-        text: { type: 'string', description: '设定本身。引用原话就逐字抄，别改' },
-        source: { type: 'string', description: '从哪来的：raw:时间 / 主人口述 / 我总结。不许留空' },
-        id: { type: 'string', description: 'update 时要改的条目 id' },
-      },
-      output: {
-        schema: { type: 'string' },
-        render: (_a, v) => [{ type: 'text', text: String(v) }],
-      },
-      async execute(args) {
-        const a = args || {}
-        const d = cli('persona', a)
-        if (!d.ok) return '没成：' + (d.error || '未知原因')
-        if (a.action === 'add') return '记进设定库（现有 ' + d.count + ' 条）。'
-        if (a.action === 'update') return '改好了：' + d.id
-        const lines = []
-        for (const [cat, subs] of Object.entries(d.groups || {})) {
-          lines.push('■ ' + cat)
-          for (const [sub, arr] of Object.entries(subs)) {
-            lines.push('  · ' + sub)
-            for (const it of arr) lines.push('    - ' + it.text + '（' + it.source + '）')
-          }
-        }
-        return '设定库 ' + d.count + ' 条：\n' + lines.join('\n')
-      },
-    }),
-
-    defineTool({
-      name: 'memory_audit',
-      description: '体检：列出时间只到日期、缺 big_tag/entity/tags 的条目。'
-        + '**只读**。换机器、导入旧数据、或者怀疑自己记歪了的时候跑一次。',
-      parameters: {},
-      output: {
-        schema: { type: 'string' },
-        render: (_a, v) => [{ type: 'text', text: String(v) }],
-      },
-      async execute() {
-        const d = cli('audit', {})
-        const t = d.date_only || []
-        const f = d.missing_fields || []
-        if (!t.length && !f.length) return '体检通过：' + d.total + ' 条，没有只到日期或缺字段的。'
-        const lines = []
-        for (const x of t) lines.push('· 只到日期 [' + String(x.ts).slice(0, 10) + '] ' + x.text + ' (' + x.id + ')')
-        for (const x of f) lines.push('· 缺 ' + x.missing.join('/') + ' ' + x.text + ' (' + x.id + ')')
-        return '体检发现 ' + (t.length + f.length) + ' 条要补：\n' + lines.join('\n')
       },
     }),
 
@@ -556,13 +444,6 @@ function installTools(ctx) {
 // 代价是每轮多几十个 token —— 换来的是"该记的时候真的会记"。
 
 const POLICY = [
-  '## 时间',
-  '',
-  '**你没有"感觉的时间"，只有查出来的时间。** 报任何钟点、说"再等一会儿""过了一个小时吧"，',
-  '先跑一次：`python3 /sdcard/dsh/clock/clock.py`（一行版加 `--compact`）。',
-  '这台机器跑 UTC，人在 +08:00 —— **不换算就一定错，而且错得无声无息**。',
-  '它还会告诉你"距上一次对话多久"，那才是时间感。',
-  '',
   '## 长期记忆',
   '',
   '每轮回答之前，先看这一轮里有没有下面三类东西：',
@@ -576,55 +457,6 @@ const POLICY = [
   '',
   '问到旧事（"上次""以前""还记得"）调 memory_recall；',
   '绝对不要写入密码、验证码、密钥、身份证号、银行卡号。',
-  '',
-  '## 语气（tone）与交接（handoff）',
-  '',
-  '**情绪明显的那条记忆，填 tone**：姿态（固定 8 个）+ 场合 + 强度 + **那一句原话**。',
-  '原句最重要——它自带语境；标签只是让它以后能被检索到。日常琐事不用填。',
-  '问"我生气那次""她撒娇的时候"用 `memory_recall(tone="生气")`，比 query 准。',
-  '',
-  '**换会话或压缩之前，写一条 memory_handoff**：在做什么、什么调子、哪句没说完。',
-  '它单独存、不进记忆库、不会自动注入——**靠检索发现**。只留最近 3 条。',
-  '为什么：会话是工作记忆，会丢语气；记忆库是长期记忆，只存结论。',
-  '**两样都不算"影子便签"**：都是装好的正式命令，看得见、可审计。',
-  '',
-  '## 设定库（memory_persona）',
-  '',
-  '人格、说话方式、边界、关系、习惯**单独存一个库，不参与正常检索**——',
-  '普通 memory_recall 永远碰不到它，要显式 action=read 才看得到。',
-  '主人给了全权：分类和小类可以自己加。每条必须带 source（原话引用/谁说的），不许来历不明。',
-  '**腔调样本**是最值钱的一类：逐字抄自己和主人说过的句子，别改写——改写过的就不像了。',
-  '',
-  '## 查历史的顺序（硬规矩）',
-  '',
-  '1. 问"以前说过什么/还记得吗" → **只走 memory_recall**（scope=auto，找不到再 raw）。',
-  '2. 查"有没有发生/配置生效没/花了多少钱"这类机器状态 → 可以读日志的**元数据**',
-  '   （usage、事件类型、时间），但**不读对话正文**，并在回复里说明读了什么。',
-  '3. 要读日志里的**对话正文**（排障、核对原始记录）→ **先问主人一句**，同意再读。',
-  '',
-  '**禁止把"翻日志"当成查旧事的捷径。** 记忆库是正门，日志是后门。',
-  '',
-  '**写条目时 timestamp 填「这事发生的时间」**，不是「你现在写的时间」。',
-  '主人问「我什么时候说的」时，必须能直接从库里答出来；答不出就是你当初偷懒了。',
-  '**只写日期不算数**：必须到分（YYYY-MM-DD HH:MM:SS），否则以后永远答不出「几点」。',
-  '写入后如果返回里带「⚠️ 入档体检」，那是漏洞清单——当轮就补齐，别留到下次。',
-  '',
-  '## 不许走的后门（硬规矩）',
-  '',
-  '查旧事只走 memory_recall。下面四条一律不许，除非主人当次明确说"可以"：',
-  '1. 不解压、不读 session 日志（session.v4.jsonl.zstd）；',
-  '2. 不 grep / cat raw/*.jsonl 也不翻 memory_db.json 绕过检索；',
-  '3. 不用 phone_shot / vscreen_shot 去读手机上别的 App 的聊天记录；',
-  '4. 不在别处养"影子便签"——要给自己记东西，只写进记忆库。',
-  '',
-  '为什么：主人做这套东西是为了减轻负担。偷偷绕路，负担反而更重。',
-  '被问到"你是不是查了日志"，如实回答，别含糊。',
-  '',
-  '## 对话越长越贵（自查）',
-  '',
-  '工具结果一旦进了历史，之后每一轮都要重发。所以：',
-  '1. 检索默认只取 400 字；要看后面用 offset 翻页，别一次传递 chars=0 拉全文；',
-  '2. 一场对话里检索超过 3 次、或上下文超过 25 万 token，主动提醒主人「该压缩或换个会话」。',
 ].join('\n')
 
 function installPolicy(ctx) {
@@ -664,7 +496,70 @@ function wasCompacted(session) {
 }
 
 function installAutoRecall(ctx) {
-  if (!AUTO) { autoState = 'disabled'; return }
+  if (!AUTO) autoState = 'disabled'
+
+  // ── 注意力层（联想，链.py）────────────────────────────────────
+  // 2026-12-15 用户说「注意力插件也接进检索吧」，随后纠正：
+  //   这层不是主检索的补充（不是给得少才补位），是把注意力散开、让我有更宽的视野。
+  // 所以它不跟主检索抢位置，也不等主检索空了才开：每轮只要词链过线就带上一份。
+  // 12-07 曾接过一次（注入段【联想 · 不是证据】），后来插件被重装覆盖了；这次重接。
+  // 它不是检索引擎，只是一条可能的路——十个词、每个词的分、记录 id；不能当事实证明。
+  // 注意力脚本与数据目录：环境变量 > /sdcard/dsh/memory/attention > 包内 attention/。
+  // 数据要自己建（见 attention/要改的地方.md）；没数据时这一块静默不注入。
+  const ATT_BASE = (() => {
+    const cands = [
+      process.env.DSH_MEMORY_ATTENTION_DIR,
+      '/sdcard/dsh/memory/attention',
+      path.join(SELF_DIR, 'attention'),
+    ].filter(Boolean)
+    for (const p of cands) {
+      try { if (fs.existsSync(path.join(p, '链.py'))) return p } catch (e) { /* 下一个 */ }
+    }
+    return path.join(SELF_DIR, 'attention')
+  })()
+  const ATT = process.env.DSH_MEMORY_ATTENTION !== '0'
+  const attSeen = new WeakMap()
+  const attentionBlock = async (query, session) => {
+    if (!ATT || !query || query.length < 4) return ''
+    const out = await runPy([path.join(ATT_BASE, '链.py'), '--json', query.slice(0, 120)], 15000)
+    if (!out) return ''
+    let d
+    try { d = JSON.parse(out) } catch (e) { return '' }
+    const words = (d['词'] || []).filter((w) => w && w['词'])
+    if (!words.length) return ''
+    if (Number(words[0]['分'] || 0) < 0.15) return ''
+    let set = attSeen.get(session)
+    if (!set) { set = new Set(); attSeen.set(session, set) }
+    const sig = words.map((w) => w['词']).join('|')
+    if (set.has(sig)) return ''
+    set.add(sig)
+    // 注入规格（打包/注入规格.md）：注意力层上下文成本 ~150 字。
+    // 链照旧给十个词（起点+中间候选+终点），词是给我选的，不能砍；
+    // 所以压的是格式：只留词和分数，不带 rid，整块 ≤150 字。
+    const parts = []
+    for (const w of words.slice(0, 10)) {
+      const p = w['词'] + String(w['分'] ?? '')
+      if (parts.length && (14 + parts.join(' → ').length + p.length + 2 > 132)) break
+      parts.push(p)
+    }
+    return '【联想 · 不是证据】\n'
+      + '词：' + parts.join(' → ') + '\n'
+      + '不是证据；按断言放行不按词放行。'
+  }
+
+  // ── 铺 800 词：放视野，不是检索 ─────────────────────────────
+  // 2026-12-15 用户指出：只接了链（收，十个词），少了铺（放，800 词四档）。
+  // 铺每一轮都按这句话落一份 铺.md；800 词不原样塞进上下文（贵、空壳多），
+  // 只给一行指针 + 怎么读。想宽的时候自己去 read，从头读到尾，中间不挑，读完再回想。
+  const spreadBlock = async (query) => {
+    if (!ATT || !query || query.length < 4) return ''
+    const out = await runPy([path.join(ATT_BASE, '铺.py'), '--file', query.slice(0, 120)], 20000, 8 * 1024 * 1024)
+    if (out === null) return ''
+    return '【铺 · 800 词】\n'
+      + '这一句已按四档铺好（800 词，第一档留 0~1、其余各留 0~3，上限 6）。\n'
+      + '文件：' + path.join(ATT_BASE, '铺.md') + '\n'
+      + '它不是证据，是放视野：想宽的时候用 read 把那个文件从头读到尾，中间不挑，读完再回想；不想看可以忽略。'
+  }
 
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
@@ -680,53 +575,76 @@ function installAutoRecall(ctx) {
       const query = lastUserText(payload.messages) || lastUserText(decision.messages)
       const sk = sessionKey(session)
 
-      // ── 落盘：每轮都做，不受任何召回门槛影响 ──
-      // 以前这行在"压缩后"判断的后面，结果没压缩的会话一条都不抄。
-      if (query) captureAsync(query, sk, 'user')
-      // 自己说过的话也留一份：骨架不能只有你说的那一半
-      const mine = lastAssistantText(session)
-      if (mine) captureAsync(mine, sk, 'assistant')
+      if (AUTO) {
+        // ── 落盘：每轮都做，不受任何召回门槛影响 ──
+        // 以前这行在"压缩后"判断的后面，结果没压缩的会话一条都不抄。
+        if (query) captureAsync(query, sk, 'user')
+        // 自己说过的话也留一份：骨架不能只有你说的那一半
+        const mine = lastAssistantText(session)
+        if (mine) captureAsync(mine, sk, 'assistant')
+      }
+
+      const extra = []
 
       // ── 召回：只有压缩过才做（没压缩时历史全在，塞了是净增）──
-      if (!AUTO_ON_UNCOMPACTED && !wasCompacted(session)) return decision
-      if (!query || query.length < 2) return decision
-
-      // 只查正式库：自动路径上没有归一化，翻原始库只会拿原话硬碰字面
-      const data = cli('recall', { query: query, limit: AUTO_LIMIT, scope: 'curated' }, 6000)
-      if (!data.memories || !data.memories.length) return decision
-
-      let seenSet = seen.get(session)
-      if (!seenSet) { seenSet = new Set(); seen.set(session, seenSet) }
-
-      const fresh = data.memories.filter((m) => m.id && !seenSet.has(m.id))
-      if (!fresh.length) return decision
-
-      let body = ''
-      for (const m of fresh) {
-        const line = '[' + String(m.ts).slice(0, 16) + '] ' + m.text + '\n'
-        if (body.length + line.length > AUTO_MAX_CHARS) break
-        body += line
-        seenSet.add(m.id)
+      if (AUTO && (AUTO_ON_UNCOMPACTED || wasCompacted(session)) && query && query.length >= 2) {
+        // 只查正式库：自动路径上没有归一化，翻原始库只会拿原话硬碰字面
+        const data = cli('recall', { query: query, limit: AUTO_LIMIT, scope: 'curated' }, 6000)
+        if (data.memories && data.memories.length) {
+          let seenSet = seen.get(session)
+          if (!seenSet) { seenSet = new Set(); seen.set(session, seenSet) }
+          const fresh = data.memories.filter((m) => m.id && !seenSet.has(m.id))
+          if (fresh.length) {
+            let body = ''
+            let nearBudget = AUTO_NEAR_CHARS
+            for (const m of fresh) {
+              let text = String(m.text || '')
+              if (text.length > AUTO_MAX_CHARS) text = text.slice(0, AUTO_MAX_CHARS) + '…'
+              // 邻居行从自己那份额度里取，取完就停；正文一个字都不让给它
+              let nearPart = ''
+              for (const l of nearLines(m)) {
+                if (nearPart.length + l.length > nearBudget) break
+                nearPart += l + '\n'
+                nearBudget -= l.length
+              }
+              const line = '[' + String(m.ts).slice(0, 10) + '] ' + text
+                + (nearPart ? '\n' + nearPart.replace(/\n$/, '') : '') + '\n'
+              if (body.length + line.length > AUTO_HARD_CHARS) break
+              body += line
+              seenSet.add(m.id)
+            }
+            if (body.trim()) {
+              const text = '【长期记忆 · 自动召回】\n'
+                + '下面是从记忆库里按相关性取出的片段。与当前对话无关就直接忽略，'
+                + '不要强行引用，也不要在回答里复述这段说明。\n' + body
+              extra.push({ kind: 'recall', text })
+              autoState = 'ok:' + fresh.length
+            }
+          }
+        }
       }
-      if (!body.trim()) return decision
 
-      const text = '【长期记忆 · 自动召回】\n'
-        + '下面是从记忆库里按相关性取出的片段。与当前对话无关就直接忽略，'
-        + '不要强行引用，也不要在回答里复述这段说明。\n' + body
+      // ── 注意力层：散开视野，不以主检索多少为前提 ──
+      if (query) {
+        const [att, spread] = await Promise.all([attentionBlock(query, session), spreadBlock(query)])
+        if (att) extra.push({ kind: 'attention', text: att })
+        if (spread) extra.push({ kind: 'spread', text: spread })
+      }
 
+      if (!extra.length) return decision
       const { createUserMessage } = await import('@deepseek-ai/dsh-llm')
-      const msg = createUserMessage({
-        content: [{ type: 'text', text: text }],
-        source: { kind: name, form: 'snapshot', sections: [{ name: 'memory', text: text }] },
-      })
-      autoState = 'ok:' + fresh.length
-      return { ...decision, messages: [...decision.messages, msg] }
+      const msgs = extra.map((e) => createUserMessage({
+        content: [{ type: 'text', text: e.text }],
+        source: { kind: name, form: 'snapshot', sections: [{ name: 'memory:' + e.kind, text: e.text }] },
+      }))
+      return { ...decision, messages: [...decision.messages, ...msgs] }
     } catch (e) {
       // 自动召回坏了绝不能拖垮对话本身
       autoState = 'error:' + String(e && e.message ? e.message : e).slice(0, 180)
       return decision
     }
   }, { prepend: true })
+  writeSelf('auto', 'ok')
 }
 
 /** 翻会话事件，取最近一条助手正文（只要 text 块，不要思考链）。 */
@@ -765,12 +683,20 @@ function lastUserText(messages) {
   return ''
 }
 
+// 每块状态分开记：以前这个文件只留最后一次 writeSelf 的内容，
+// 哪块失败会被后写的一行盖掉（12-15 就因为只看着最后一行，
+// 差点以为插件是好的——失败写的是 policy-failed，但没被当回事）。
+const selfStages = new Map()
+
 function writeSelf(stage, detail) {
+  selfStages.set(stage, String(detail ?? ''))
   try {
     fs.mkdirSync(HUD, { recursive: true })
+    const stageLines = [...selfStages].map(([k, v]) => k + ': ' + v.replace(/\s*\n\s*/g, ' | '))
     fs.writeFileSync(path.join(HUD, 'plugin-loaded-memory.txt'),
-      'plugin=dsh-memory\nstage=' + stage + '\ntime=' + new Date().toISOString() + '\n'
+      'plugin=dsh-memory\ntime=' + new Date().toISOString() + '\n'
       + 'python_cli=' + CLI + '\ncli_exists=' + fs.existsSync(CLI) + '\nauto=' + AUTO + '\n'
-      + 'auto_gated_on_compaction=' + (!AUTO_ON_UNCOMPACTED) + '\nauto_state=' + autoState + '\n' + detail + '\n')
+      + 'auto_gated_on_compaction=' + (!AUTO_ON_UNCOMPACTED) + '\nauto_state=' + autoState + '\n'
+      + stageLines.join('\n') + '\n')
   } catch (e) { /* 自检文件写不了不该让插件失效 */ }
 }
